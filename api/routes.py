@@ -17,7 +17,8 @@ from typing import Optional
 import boto3
 from botocore.config import Config
 from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -30,13 +31,21 @@ router = APIRouter(prefix="/api", tags=["resources"])
 
 # ── Cloudflare R2 Client Setup ──────────────────────────────────────────────────
 
-BUCKET_NAME = "dpharma-notes"
+ENDPOINT_URL = (
+    os.getenv("R2_ENDPOINT_URL")
+    or os.getenv("AWS_ENDPOINT_URL_S3")
+    or os.getenv("AWS_ENDPOINT_URL")
+    or ""
+).rstrip("/")
+
+BUCKET_NAME = os.getenv("R2_BUCKET") or os.getenv("S3_BUCKET") or "dpharma-notes"
 
 s3_client = boto3.client(
     "s3",
-    endpoint_url=os.getenv("R2_ENDPOINT_URL"),
-    aws_access_key_id=os.getenv("R2_ACCESS_KEY_ID"),
-    aws_secret_access_key=os.getenv("R2_SECRET_ACCESS_KEY"),
+    endpoint_url=ENDPOINT_URL or None,
+    aws_access_key_id=os.getenv("R2_ACCESS_KEY_ID") or os.getenv("AWS_ACCESS_KEY_ID"),
+    aws_secret_access_key=os.getenv("R2_SECRET_ACCESS_KEY") or os.getenv("AWS_SECRET_ACCESS_KEY"),
+    region_name=os.getenv("AWS_REGION") or "us-east-1",
     config=Config(signature_version="s3v4")
 )
 
@@ -157,8 +166,7 @@ async def upload_resource(
         )
 
     # 5. Build dynamic R2 URL layout link for document retrieval
-    endpoint_clean = os.getenv("R2_ENDPOINT_URL", "").rstrip("/")
-    cloud_file_url = f"{endpoint_clean}/{BUCKET_NAME}/{final_name}"
+    cloud_file_url = f"{ENDPOINT_URL}/{BUCKET_NAME}/{final_name}"
 
     # 6. Persist cloud metadata references to the database
     resource = Resource(
@@ -171,6 +179,10 @@ async def upload_resource(
     db.add(resource)
     await db.flush()
     await db.refresh(resource)
+
+    # 7. Serve downloads through the app (bucket objects are private)
+    resource.file_path = f"/api/notes/{resource.id}/download"
+    await db.flush()
 
     return ResourceOut.model_validate(resource)
 
@@ -206,6 +218,45 @@ async def list_notes(
     return ResourceListResponse(
         total=len(rows),
         items=[ResourceOut.model_validate(r) for r in rows],
+    )
+
+
+# ── GET /api/notes/{id}/download ───────────────────────────────────────────────
+
+@router.get(
+    "/notes/{note_id}/download",
+    summary="Download a resource file from cloud storage",
+)
+async def download_note(
+    note_id: int,
+    db: AsyncSession = Depends(get_db),
+):
+    result = await db.execute(select(Resource).where(Resource.id == note_id))
+    resource = result.scalar_one_or_none()
+
+    if resource is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Resource with id={note_id} does not exist.",
+        )
+
+    try:
+        obj = await run_in_threadpool(
+            s3_client.get_object, Bucket=BUCKET_NAME, Key=resource.file_name
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"File not found in cloud storage: {exc}",
+        )
+
+    headers = {
+        "Content-Disposition": f'attachment; filename="{resource.file_name}"',
+    }
+    return StreamingResponse(
+        obj["Body"].iter_chunks(chunk_size=65536),
+        media_type=obj.get("ContentType") or "application/octet-stream",
+        headers=headers,
     )
 
 
